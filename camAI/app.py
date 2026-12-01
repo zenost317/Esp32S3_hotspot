@@ -2,24 +2,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cache
 from html import escape
 from pathlib import Path
-from typing import Any, Generator
+from typing import Any, TYPE_CHECKING
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
-import base64
 import json
 import re
 import time
 import threading
-import queue
 import numpy as np
 
 import cv2
 import streamlit as st
-from ultralytics import YOLO
+
+if TYPE_CHECKING:
+    from ultralytics import YOLO
 
 
 MODEL_PATH = Path(__file__).with_name("best (3).pt")
@@ -38,6 +37,9 @@ DEFAULT_AI_ALERT_SEND_INTERVAL_SECONDS = 8.0
 ESP32_STREAM_PATH = "/stream"
 DEFAULT_AI_TARGET_FPS = 5
 DEFAULT_AI_CPU_THREADS = 2
+CAMERA_READ_TIMEOUT_SECONDS = 5.0
+CAMERA_IDLE_TIMEOUT_SECONDS = 15.0
+CAMERA_RETRY_INTERVAL_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -149,7 +151,6 @@ st.html(
     .sensor-card--offline .sensor-card__icon svg { color: #dc2626; }
     .sensor-card--weather .sensor-card__icon svg { color: #d97706; }
     .sensor-card--wind .sensor-card__icon svg { color: #475569; }
-    .camera-caption { color: #64748b; font-size: 0.88rem; margin-top: 0.55rem; text-align: center; }
 
     /* DARK MODE — works with Streamlit's data-theme="dark" */
     :root[data-theme="dark"] .section-title,
@@ -180,8 +181,6 @@ st.html(
     [data-theme="dark"] .sensor-card--weather .sensor-card__icon svg { color: #fbbf24; }
     :root[data-theme="dark"] .sensor-card--wind .sensor-card__icon svg,
     [data-theme="dark"] .sensor-card--wind .sensor-card__icon svg { color: #94a3b8; }
-    :root[data-theme="dark"] .camera-caption,
-    [data-theme="dark"] .camera-caption { color: #94a3b8; }
 
     /* DARK MODE — also catch prefers-color-scheme for OS-level */
     @media (prefers-color-scheme: dark) {
@@ -199,7 +198,6 @@ st.html(
         .sensor-card--offline .sensor-card__icon svg { color: #f87171; }
         .sensor-card--weather .sensor-card__icon svg { color: #fbbf24; }
         .sensor-card--wind .sensor-card__icon svg { color: #94a3b8; }
-        .camera-caption { color: #94a3b8; }
     }
 
     .monitor-shell {
@@ -220,14 +218,6 @@ st.html(
         align-items: center;
         justify-content: center;
         box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
-    }
-
-    .monitor-frame img {
-        display: block;
-        width: 100%;
-        height: 100%;
-        object-fit: contain;
-        background: #020617;
     }
 
     .monitor-placeholder {
@@ -263,31 +253,8 @@ st.html(
         line-height: 1.5;
     }
 
-    .monitor-badge {
-        position: absolute;
-        left: 14px;
-        top: 14px;
-        max-width: calc(100% - 28px);
-        padding: 8px 12px;
-        border-radius: 8px;
-        color: #ffffff;
-        font-size: 0.88rem;
-        font-weight: 800;
-        line-height: 1.25;
-        background: rgba(22, 163, 74, 0.92);
-        box-shadow: 0 8px 22px rgba(15, 23, 42, 0.22);
-    }
-
-    .monitor-frame--warning .monitor-badge {
-        background: rgba(217, 119, 6, 0.94);
-    }
-
     .monitor-frame--danger {
         border-color: #dc2626;
-    }
-
-    .monitor-frame--danger .monitor-badge {
-        background: rgba(220, 38, 38, 0.95);
     }
     </style>
     """
@@ -304,8 +271,6 @@ if "weather_cache" not in st.session_state:
     st.session_state.weather_cache_time = 0.0
 if "force_update" not in st.session_state:
     st.session_state.force_update = False
-if "ai_running" not in st.session_state:
-    st.session_state.ai_running = False
 
 
 TEMPERATURE_ICON = """
@@ -417,60 +382,54 @@ SENSOR_TIMESTAMP_KEYS = (
 )
 
 class MJPEGStreamReader:
-    """
-    Đọc MJPEG stream từ ESP32 bằng HTTP thuần — không dùng FFmpeg.
-    Background thread luôn consume frame, tránh stall ESP32.
-    Queue có maxsize=2: tự drop frame cũ khi inference chậm.
-    """
+    """Đọc MJPEG liên tục và giữ khung mới nhất cho giao diện và YOLO."""
 
-    def __init__(self, url: str, maxsize: int = 2):
+    def __init__(self, url: str):
         self._url = url
-        self._queue: queue.Queue = queue.Queue(maxsize=maxsize)
+        self._frame: np.ndarray | None = None
+        self._last_used_at = time.monotonic()
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
-        self.is_connected = False
         self.error: str | None = None
 
     def start(self) -> "MJPEGStreamReader":
         self._thread.start()
         return self
 
+    @property
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
     def stop(self) -> None:
         self._stop_event.set()
-        self._thread.join(timeout=5)
+        self._thread.join(timeout=CAMERA_READ_TIMEOUT_SECONDS)
 
-    def read(self, timeout: float = 2.0) -> tuple[bool, np.ndarray | None]:
-        try:
-            return True, self._queue.get(timeout=timeout)
-        except queue.Empty:
-            return False, None
-
-    def _put_frame(self, frame: np.ndarray) -> None:
-        # Queue đầy → drop frame cũ nhất, ưu tiên frame mới nhất
-        if self._queue.full():
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                pass
-        try:
-            self._queue.put_nowait(frame)
-        except queue.Full:
-            pass
+    def read(self) -> np.ndarray | None:
+        self._last_used_at = time.monotonic()
+        return self._frame
 
     def _read_loop(self) -> None:
-        from urllib.request import urlopen, Request as URLRequest
         try:
-            req = URLRequest(
+            request = Request(
                 self._url,
-                headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+                headers={"Cache-Control": "no-cache", "Connection": "close"},
             )
-            with urlopen(req, timeout=15) as response:
-                self.is_connected = True
+            with urlopen(request, timeout=CAMERA_READ_TIMEOUT_SECONDS) as response:
+                if response.headers.get_content_type() != "multipart/x-mixed-replace":
+                    raise RuntimeError("URL camera không trả về luồng MJPEG.")
+
                 buf = b""
+                last_frame_at = time.monotonic()
                 while not self._stop_event.is_set():
-                    chunk = response.read(8192)
+                    now = time.monotonic()
+                    if now - self._last_used_at >= CAMERA_IDLE_TIMEOUT_SECONDS:
+                        return
+                    if now - last_frame_at >= CAMERA_READ_TIMEOUT_SECONDS:
+                        raise TimeoutError("Không nhận được khung JPEG từ luồng camera.")
+
+                    chunk = response.read1(8192)
                     if not chunk:
-                        break
+                        raise RuntimeError("Camera đã đóng luồng MJPEG.")
                     buf += chunk
 
                     # Buffer quá lớn (>2MB) → cắt từ JPEG start gần nhất
@@ -493,11 +452,66 @@ class MJPEGStreamReader:
                         arr = np.frombuffer(jpeg, dtype=np.uint8)
                         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                         if frame is not None:
-                            self._put_frame(frame)
+                            self._frame = frame
+                            last_frame_at = time.monotonic()
 
         except Exception as exc:
-            self.error = str(exc)
-            self.is_connected = False
+            if not self._stop_event.is_set():
+                self.error = str(exc)
+
+
+@dataclass
+class CameraMonitor:
+    stream_url: str
+    reader: MJPEGStreamReader | None = None
+    retry_at: float = 0.0
+    stream_error: str | None = None
+    raw_frame: np.ndarray | None = None
+    analysis_until: float = 0.0
+    analysis_error: str | None = None
+    analyzed_frame: np.ndarray | None = None
+    processed_frame: np.ndarray | None = None
+    alert_status: tuple[str, str] | None = None
+    detection_caption: str = ""
+    last_alert_sent_at: float = float("-inf")
+
+    def start_analysis(self, duration: float) -> None:
+        self.analysis_until = time.monotonic() + duration
+        self.analysis_error = None
+        self.analyzed_frame = None
+        self.processed_frame = None
+        self.alert_status = None
+        self.detection_caption = ""
+        self.last_alert_sent_at = float("-inf")
+
+    def stop_reader(self) -> None:
+        if self.reader is not None:
+            self.reader.stop()
+            self.reader = None
+        self.raw_frame = None
+        self.stream_error = None
+        self.retry_at = 0.0
+
+    def read_frame(self) -> np.ndarray | None:
+        now = time.monotonic()
+        frame = None
+        if self.reader is not None:
+            frame = self.reader.read()
+            if frame is not None:
+                self.raw_frame = frame
+            if self.reader.is_alive:
+                if frame is not None:
+                    self.stream_error = None
+                return frame
+
+            self.stream_error = self.reader.error
+            self.reader = None
+
+        if self.reader is None and now >= self.retry_at:
+            self.reader = MJPEGStreamReader(self.stream_url).start()
+            self.retry_at = now + CAMERA_RETRY_INTERVAL_SECONDS
+
+        return frame
 
 
 def configure_ai_runtime(cpu_threads: int = DEFAULT_AI_CPU_THREADS) -> None:
@@ -525,6 +539,9 @@ def load_model() -> YOLO:
     configure_ai_runtime()
     if not MODEL_PATH.exists():
         raise FileNotFoundError(f"Không tìm thấy model: {MODEL_PATH}")
+
+    from ultralytics import YOLO
+
     return YOLO(str(MODEL_PATH))
 
 
@@ -1063,25 +1080,6 @@ def resize_frame(frame, frame_width: int):
     return cv2.resize(frame, (frame_width, int(frame.shape[0] * scale)))
 
 
-def frame_to_data_uri(frame_rgb) -> str:
-    encoded = base64.b64encode(frame_to_jpeg_bytes(frame_rgb)).decode("ascii")
-    return f"data:image/jpeg;base64,{encoded}"
-
-
-def render_processed_frame(frame_rgb, level: str, message: str) -> str:
-    image_uri = frame_to_data_uri(frame_rgb)
-    safe_level = escape(level)
-    safe_message = escape(message)
-    return f"""
-        <div class="monitor-shell">
-            <div class="monitor-frame monitor-frame--{safe_level}">
-                <img src="{image_uri}" alt="Khung hình đã được YOLOv8 xử lý" />
-                <div class="monitor-badge">{safe_message}</div>
-            </div>
-        </div>
-    """
-
-
 def render_offline_monitor(title: str, message: str) -> None:
     st.html(
         f"""
@@ -1098,179 +1096,103 @@ def render_offline_monitor(title: str, message: str) -> None:
     )
 
 
-def can_open_stream(camera_url: str, timeout: float = 1.5) -> tuple[bool, str | None]:
-    try:
-        stream_url = normalize_camera_stream_url(camera_url)
-        request = Request(stream_url, headers={"Cache-Control": "no-cache"})
-        with urlopen(request, timeout=timeout) as response:
-            response.read(1)
-        return True, None
-    except (HTTPError, URLError, TimeoutError, OSError) as exc:
-        return False, str(exc)
-
-
-def process_video_source(
-    video_source: str,
+def analyze_camera_frame(
+    camera: CameraMonitor,
+    frame: np.ndarray,
     confidence: float,
     frame_width: int,
-    max_seconds: int | None = None,
-    send_ai_alerts: bool = False,
-    target_fps: float = DEFAULT_AI_TARGET_FPS,
+    send_ai_alerts: bool,
 ) -> None:
-    stream_url = normalize_camera_stream_url(video_source)
-    configure_ai_runtime()
-
-    # Đánh dấu AI đang chạy để ngăn render_live_camera mở kết nối song song
-    st.session_state.ai_running = True
-
     try:
         model = load_model()
     except Exception as exc:
-        st.error(f"Không tải được model YOLOv8: {exc}")
-        st.session_state.ai_running = False
+        camera.analysis_error = f"Không tải được model YOLOv8 ({MODEL_PATH.name}): {exc}"
+        camera.analysis_until = 0.0
         return
-
-    # Chờ 1.5s để trình duyệt giải phóng kết nối MJPEG cũ (từ <img src>).
-    # ESP32-CAM chỉ hỗ trợ 1 kết nối stream đồng thời.
-    time.sleep(1.5)
-
-    reader = MJPEGStreamReader(stream_url, maxsize=2).start()
-
-    # Chờ kết nối tối đa 8 giây (tăng từ 5s để ESP32 có thời gian sẵn sàng)
-    deadline = time.time() + 8.0
-    with st.spinner("Đang kết nối stream ESP32..."):
-        while not reader.is_connected and reader.error is None and time.time() < deadline:
-            time.sleep(0.1)
-
-    if not reader.is_connected:
-        reader.stop()
-        st.session_state.ai_running = False
-        render_offline_monitor(
-            "Không có tín hiệu",
-            f"Không kết nối được đến {stream_url}: {reader.error or 'Timeout'}",
-        )
-        return
-
-    frame_placeholder = st.empty()
-    status_placeholder = st.empty()
-    detail_placeholder = st.empty()
-
-    started_at = time.time()
-    last_alert_sent_at = 0.0
-    failed_reads = 0
-    max_failed_reads = 15
-    frame_interval = 1.0 / max(1, target_fps)
 
     try:
-        while True:
-            loop_start = time.time()
-
-            if max_seconds is not None and loop_start - started_at >= max_seconds:
-                st.info("Đã dừng phân tích theo thời lượng đã đặt.")
-                break
-
-            # Background thread đã drop frame cũ → luôn nhận frame mới nhất
-            ok, frame = reader.read(timeout=3.0)
-            if not ok:
-                failed_reads += 1
-                if failed_reads >= max_failed_reads:
-                    st.warning("Luồng camera bị ngắt hoặc không nhận được frame.")
-                    break
-                continue
-            failed_reads = 0
-
-            frame = resize_frame(frame, frame_width)
-
-            try:
-                results = model.predict(frame, conf=confidence, verbose=False)
-            except Exception as exc:
-                st.error(f"Lỗi YOLOv8: {exc}")
-                break
-
-            detected_names: list[str] = []
-            detections: list[str] = []
-            for result in results:
-                for box in result.boxes:
-                    class_id = int(box.cls[0])
-                    class_name = str(model.names[class_id])
-                    score = float(box.conf[0])
-                    detected_names.append(class_name)
-                    detections.append(f"{class_name} ({score:.2f})")
-
-            level, message = build_alert_state(detected_names)
-            annotated_frame = results[0].plot()
-            annotated_frame_rgb = cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB)
-
-            # st.image() thay vì html(base64)
-            frame_placeholder.image(
-                annotated_frame_rgb,
-                channels="RGB",
-                use_container_width=True,
-            )
-            with status_placeholder.container():
-                show_status(level, message)
-
-            detected_set = {n.lower() for n in detected_names}
-            should_send_alert = bool({"fire", "smoke"} & detected_set)
-            esp32_alert_sent: bool | None = None
-
-            if (
-                send_ai_alerts
-                and should_send_alert
-                and time.time() - last_alert_sent_at >= DEFAULT_AI_ALERT_SEND_INTERVAL_SECONDS
-            ):
-                esp32_alert_sent = send_alert_to_esp32(
-                    video_source,
-                    detected_names,
-                    annotated_frame_rgb,
-                    detections,
-                )
-                last_alert_sent_at = time.time()
-
-            if detections:
-                suffix = ""
-                if esp32_alert_sent is True:
-                    suffix = " | ✅ ESP32 đã nhận cảnh báo"
-                elif esp32_alert_sent is False:
-                    suffix = " | ⚠️ ESP32 chưa nhận được"
-                detail_placeholder.caption("Phát hiện: " + ", ".join(detections) + suffix)
-            else:
-                detail_placeholder.caption("Không có đối tượng nào trong khung hình.")
-
-            # Giới hạn FPS để không quá tải ESP32 và CPU
-            elapsed = time.time() - loop_start
-            sleep_time = frame_interval - elapsed
-            if sleep_time > 0:
-                time.sleep(sleep_time)
-
-    finally:
-        reader.stop()
-        st.session_state.ai_running = False
-
-def render_live_camera(camera_url: str) -> None:
-    # Nếu AI đang chạy hoặc sắp chạy, KHÔNG mở kết nối stream từ browser
-    # vì ESP32-CAM chỉ hỗ trợ 1 kết nối MJPEG đồng thời.
-    if st.session_state.get("ai_running", False):
-        st.info("Camera đang được sử dụng bởi AI nhận diện cháy. Khung hình xử lý hiển thị ở phần bên dưới.")
+        result = model.predict(resize_frame(frame, frame_width), conf=confidence, verbose=False)[0]
+        detections: list[str] = []
+        detected_names: list[str] = []
+        if result.boxes is not None:
+            for box in result.boxes:
+                class_name = str(result.names[int(box.cls[0])])
+                detected_names.append(class_name)
+                detections.append(f"{class_name} ({float(box.conf[0]):.2f})")
+        annotated_frame = result.plot()
+    except Exception as exc:
+        camera.analysis_error = f"Lỗi khi xử lý khung hình bằng YOLOv8: {exc}"
+        camera.analysis_until = 0.0
         return
 
-    stream_url = normalize_camera_stream_url(camera_url)
-    # Thêm timestamp vào URL để tránh browser cache kết nối cũ
-    cache_buster = f"{'&' if '?' in stream_url else '?'}_t={int(time.time())}"
-    safe_url = escape(stream_url + cache_buster, quote=True)
-
-    st.html(
-        f"""
-        <div class="monitor-shell">
-            <div class="monitor-frame">
-                <img src="{safe_url}" alt="Luồng trực tiếp ESP32-CAM" />
-            </div>
-        </div>
-        <div class="camera-caption">
-            Đang hiển thị luồng MJPEG trực tiếp từ ESP32-CAM. Trình duyệt cần truy cập được cùng mạng với camera.
-        </div>
-        """
+    camera.analyzed_frame = frame
+    camera.processed_frame = annotated_frame
+    camera.alert_status = build_alert_state(detected_names)
+    camera.detection_caption = (
+        "Phát hiện: " + ", ".join(detections)
+        if detections
+        else "Không có đối tượng nào trong khung hình."
     )
+
+    detected_set = {name.lower() for name in detected_names}
+    if (
+        send_ai_alerts
+        and {"fire", "smoke"} & detected_set
+        and time.monotonic() - camera.last_alert_sent_at >= DEFAULT_AI_ALERT_SEND_INTERVAL_SECONDS
+    ):
+        sent = send_alert_to_esp32(
+            camera.stream_url,
+            detected_names,
+            cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB),
+            detections,
+        )
+        camera.last_alert_sent_at = time.monotonic()
+        camera.detection_caption += " | ✅ ESP32 đã nhận cảnh báo" if sent else " | ⚠️ ESP32 chưa nhận được"
+
+
+def render_camera_monitor(
+    camera: CameraMonitor,
+    show_live_camera: bool,
+    confidence: float,
+    frame_width: int,
+    send_ai_alerts: bool,
+) -> None:
+    analyzing = time.monotonic() < camera.analysis_until
+    if not show_live_camera and not analyzing:
+        st.rerun()
+
+    frame = camera.read_frame()
+    frame_placeholder = st.empty()
+    if analyzing and frame is not None and frame is not camera.analyzed_frame:
+        if camera.processed_frame is None:
+            frame_placeholder.image(frame, channels="BGR", width="stretch")
+            with st.spinner("Đang khởi động nhận diện YOLOv8…"):
+                analyze_camera_frame(camera, frame, confidence, frame_width, send_ai_alerts)
+        else:
+            analyze_camera_frame(camera, frame, confidence, frame_width, send_ai_alerts)
+
+    image = camera.processed_frame if analyzing and camera.analysis_error is None else camera.raw_frame
+    if image is None:
+        image = camera.raw_frame
+    if image is not None:
+        frame_placeholder.image(image, channels="BGR", width="stretch")
+
+    if camera.stream_error:
+        message = f"{camera.stream_url} — {camera.stream_error}. Đang thử kết nối lại."
+        if image is None:
+            render_offline_monitor("Không nhận được hình ảnh từ camera", message)
+        else:
+            st.warning(f"Mất kết nối camera. Đang hiển thị khung hình cuối. {message}")
+    elif camera.raw_frame is None:
+        st.info(f"Đang chờ khung hình từ {camera.stream_url}…")
+
+    if camera.analysis_error:
+        st.error(camera.analysis_error)
+    elif analyzing and camera.alert_status is not None and camera.stream_error is None:
+        show_status(*camera.alert_status)
+        st.caption(camera.detection_caption)
+    elif camera.analysis_until and not analyzing:
+        st.caption("Đã dừng nhận diện theo thời lượng đã đặt.")
 
 
 firebase_config = _parse_firebase_config()
@@ -1307,7 +1229,7 @@ with st.sidebar:
     confidence = DEFAULT_CONFIDENCE
     frame_width = DEFAULT_FRAME_WIDTH
     stream_analysis_seconds = DEFAULT_STREAM_ANALYSIS_SECONDS
-    target_fps = st.slider("FPS nhận diện AI", 1, 15, DEFAULT_AI_TARGET_FPS, 1)
+    target_fps = st.slider("FPS hiển thị và nhận diện", 1, 15, DEFAULT_AI_TARGET_FPS, 1)
 
     st.divider()
     st.header("Model")
@@ -1549,31 +1471,30 @@ weather_time = (
 st.caption(f"Cảm biến cập nhật lúc {sensor_time}  ·  Thời tiết cập nhật lúc {weather_time}")
 
 st.divider()
-st.markdown('<div class="section-title">Camera trực tiếp</div>', unsafe_allow_html=True)
+st.markdown('<div class="section-title">Camera ESP32-CAM</div>', unsafe_allow_html=True)
 
-is_live_ai_running = start_clicked
-
-if is_live_ai_running:
-    # Khi AI đang chạy, KHÔNG embed <img src="/stream"> vào browser
-    # để tránh mở 2 kết nối đồng thời đến ESP32 (chỉ hỗ trợ 1)
-    st.info("⚡ Đang dùng luồng ESP32-CAM cho AI nhận diện cháy. Khung hình xử lý sẽ hiển thị ở phần bên dưới.")
-elif show_live_camera:
-    render_live_camera(camera_stream_url)
-else:
-    st.info("Bật 'Hiển thị camera trực tiếp' trong sidebar để xem luồng ESP32-CAM.")
-
-st.divider()
-st.markdown('<div class="section-title">Phân tích hình ảnh và cảnh báo cháy</div>', unsafe_allow_html=True)
+stream_url = normalize_camera_stream_url(camera_stream_url)
+camera = st.session_state.get("camera_monitor")
+if camera is None or camera.stream_url != stream_url:
+    if camera is not None:
+        camera.stop_reader()
+    camera = CameraMonitor(stream_url)
+    st.session_state.camera_monitor = camera
 
 if start_clicked:
-    if not camera_stream_url.strip():
-        st.warning("Chưa có thiết bị để kết nối.")
-    else:
-        process_video_source(
-            camera_stream_url.strip(),
-            confidence,
-            frame_width,
-            max_seconds=stream_analysis_seconds,
-            send_ai_alerts=send_ai_alerts,
-            target_fps=target_fps,
+    camera.start_analysis(stream_analysis_seconds)
+
+if show_live_camera or time.monotonic() < camera.analysis_until:
+    if stream_url:
+        st.fragment(render_camera_monitor, run_every=1 / target_fps)(
+            camera, show_live_camera, confidence, frame_width, send_ai_alerts
         )
+    else:
+        st.warning("Nhập URL camera ESP32-CAM để kết nối.")
+else:
+    camera.stop_reader()
+    st.info("Bật 'Hiển thị camera trực tiếp' trong sidebar để xem luồng ESP32-CAM.")
+    if camera.analysis_error:
+        st.error(camera.analysis_error)
+    elif camera.analysis_until:
+        st.caption("Đã dừng nhận diện theo thời lượng đã đặt.")
